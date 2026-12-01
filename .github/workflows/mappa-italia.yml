@@ -1,0 +1,86 @@
+name: Mappa Italia offline
+
+# Genera la mappa vettoriale dell'Italia (schema OpenMapTiles, lo stesso di OpenFreeMap usato da Navi)
+# in un unico file PMTiles + font e icone dello stile, e la pubblica nella release "mappa-italia".
+# Gira ogni lunedì notte e a richiesta.
+
+on:
+  schedule:
+    - cron: "17 2 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  mappa:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Libera spazio sul disco
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Genera italia.pmtiles con Planetiler
+        run: |
+          mkdir -p work && cd work
+          curl -sSL -o planetiler.jar https://github.com/onthegomap/planetiler/releases/latest/download/planetiler.jar
+          java -Xmx10g -jar planetiler.jar --area=italy --download --output=italia.pmtiles --force
+          ls -la italia.pmtiles
+          du -h italia.pmtiles
+
+      - name: Font e icone dello stile (per usarlo senza rete)
+        run: |
+          cd work
+          python3 - <<'EOF'
+          import json, os, urllib.request, urllib.parse
+          os.makedirs("assets/fonts", exist_ok=True); os.makedirs("assets/sprites", exist_ok=True)
+          def get(u): return urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": "navi-auto-ci"})).read()
+          stacks = set(); sprites = set(); glyphs = set()
+          for name in ["dark", "liberty", "positron"]:
+              st = json.loads(get(f"https://tiles.openfreemap.org/styles/{name}"))
+              open(f"assets/{name}.json", "w").write(json.dumps(st))
+              glyphs.add(st["glyphs"])
+              sp = st.get("sprite")
+              if isinstance(sp, str): sprites.add(sp)
+              elif isinstance(sp, list): sprites.update(x["url"] for x in sp)
+              for l in st["layers"]:
+                  tf = l.get("layout", {}).get("text-font")
+                  if isinstance(tf, list) and tf and all(isinstance(x, str) for x in tf):
+                      stacks.add(",".join(tf))
+          print("glyphs:", glyphs, "sprites:", sprites, "stacks:", stacks)
+          ranges = ["0-255", "256-511", "512-767", "8192-8447"]
+          for g in glyphs:
+              for s in stacks:
+                  os.makedirs(f"assets/fonts/{s}", exist_ok=True)
+                  for r in ranges:
+                      u = g.replace("{fontstack}", urllib.parse.quote(s)).replace("{range}", r)
+                      try: open(f"assets/fonts/{s}/{r}.pbf", "wb").write(get(u))
+                      except Exception as e: print("font mancante", s, r, e)
+          for sp in sprites:
+              base = os.path.basename(sp)
+              for suf in [".json", ".png", "@2x.json", "@2x.png"]:
+                  try: open(f"assets/sprites/{base}{suf}", "wb").write(get(sp + suf))
+                  except Exception as e: print("sprite mancante", sp + suf, e)
+          json.dump({"glyphs": list(glyphs), "sprites": list(sprites), "stacks": sorted(stacks)}, open("assets/info.json", "w"))
+          EOF
+          cd assets && zip -qr ../stile-offline.zip . && cd ..
+          du -h stile-offline.zip
+
+      - name: Pubblica nella release mappa-italia
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd work
+          date -u +%Y-%m-%d > versione.txt
+          stat -c %s italia.pmtiles > dimensione.txt
+          gh release view mappa-italia -R ${{ github.repository }} >/dev/null 2>&1 || \
+            gh release create mappa-italia -R ${{ github.repository }} --title "Mappa Italia offline" \
+              --notes "Mappa vettoriale dell'Italia per Navi Auto, aggiornata ogni settimana. Dati © OpenStreetMap contributors, schema OpenMapTiles."
+          gh release upload mappa-italia italia.pmtiles stile-offline.zip versione.txt dimensione.txt --clobber -R ${{ github.repository }}
